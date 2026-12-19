@@ -6,7 +6,7 @@ import math
 import numpy as np
 import skia
 
-from . import stats
+from . import stats, tactics
 from .tracking import Clip
 from .colours import display_colours, control_tints
 
@@ -26,6 +26,9 @@ class RenderOptions:
     compact_hud: bool = False
     control: bool = False
     lines: bool = False
+    team_lines: bool = False
+    ball_path: bool = False
+    highlight_seconds: float = 3.0
 
     @property
     def label_mode(self):
@@ -102,6 +105,7 @@ class Renderer:
             (r.frame, r.track_id): (r.speed_mps, r.cum_distance_m)
             for r in stats.track_kinematics(clip).itertuples(index=False)
         }
+        self._play_data = None
         self._trails = {}
         for track, group in clip.frames.groupby("track_id", sort=False):
             frames = group.frame.to_numpy()
@@ -271,6 +275,8 @@ class Renderer:
             self._draw_control(canvas, frame, opts, pitch_rect)
         if opts.lines:
             self._draw_lines(canvas, frame, opts)
+        if opts.team_lines:
+            self._draw_team_lines(canvas, frame, opts)
         if opts.shape:
             for role in ("home", "away"):
                 points = stats.team_shape_hull(self.clip, frame, role)
@@ -305,6 +311,8 @@ class Renderer:
                     path,
                     _paint(_colour(self.colours[data.role], 0.30), max(1, unit * 2)),
                 )
+        if opts.ball_path:
+            self._draw_ball_path(canvas, frame, opts)
         data = self.clip.at(frame)
         # Draw every dot (ball last), then all labels above the dots.
         objects = sorted(data.itertuples(index=False), key=lambda r: r.role == "ball")
@@ -365,6 +373,8 @@ class Renderer:
                 skia.Rect.MakeXYWH(0, 0, available, opts.height),
                 _paint(_colour("#050B10", 0.60)),
             )
+        if opts.ball_path:
+            self._draw_highlight(canvas, frame, opts, available)
         if opts.hud:
             self._hud_edge = opts.width - 1
             canvas.save()
@@ -447,6 +457,207 @@ class Renderer:
                 max(8, 16 * u),
                 colour,
             )
+
+    def _plays(self):
+        """Plays, frame index and pass frames, computed on first use."""
+        if self._play_data is None:
+            table = tactics.plays(self.clip)
+            self._play_data = (
+                table,
+                tactics.play_index(self.clip, table),
+                table.attrs.get("pass_frames", []),
+            )
+        return self._play_data
+
+    def _play_at(self, frame):
+        table, index, _ = self._plays()
+        if not 0 <= frame < len(index) or index[frame] < 0:
+            return None
+        return int(index[frame])
+
+    def _finished_play(self, frame, opts):
+        """A play that ended in a goal or lost ball within the highlight window."""
+        table, _, _ = self._plays()
+        window = max(0.0, opts.highlight_seconds) * self.clip.meta.fps
+        ended = table.loc[
+            table.outcome.isin(["goal", "lost"])
+            & (table.end_frame <= frame)
+            & (table.end_frame >= frame - window)
+        ]
+        return None if ended.empty else int(ended.index[-1])
+
+    def _path(self, canvas, runs, opts, colour, alpha, width):
+        path = skia.Path()
+        for run in runs:
+            if len(run) >= 2:
+                path.addPoly([self.pitch_to_px(*p, opts) for p in run], False)
+        paint = _paint(_colour("#0A1720", alpha * 0.8), width + 3)
+        paint.setStrokeJoin(skia.Paint.kRound_Join)
+        paint.setStrokeCap(skia.Paint.kRound_Cap)
+        canvas.drawPath(path, paint)
+        paint = _paint(_colour(colour, alpha), width)
+        paint.setStrokeJoin(skia.Paint.kRound_Join)
+        paint.setStrokeCap(skia.Paint.kRound_Cap)
+        canvas.drawPath(path, paint)
+
+    def _ball_at(self, frame):
+        runs = tactics.ball_path(self.clip, frame, frame)
+        return runs[0][0] if runs else None
+
+    def _draw_play(self, canvas, i, upto, opts, alpha):
+        table, _, pass_frames = self._plays()
+        play = table.iloc[i]
+        u = min(opts.width / 1920, opts.height / 1080)
+        colour = self.colours[play.team]
+        end = min(upto, int(play.end_frame))
+        runs = tactics.ball_path(self.clip, int(play.start_frame), end)
+        self._path(canvas, runs, opts, colour, alpha, max(1.5, 3.5 * u))
+        start = runs[0][0] if runs else None
+        if start is not None:
+            canvas.drawCircle(
+                *self.pitch_to_px(*start, opts),
+                max(3, 7 * u),
+                _paint(_colour(colour, alpha), max(1, 2.5 * u)),
+            )
+        for f in pass_frames[i] if i < len(pass_frames) else []:
+            if f > end:
+                break
+            position = self._ball_at(f)
+            if position is not None:
+                x, y = self.pitch_to_px(*position, opts)
+                canvas.drawCircle(
+                    x, y, max(2.5, 5 * u), _paint(_colour("#0A1720", alpha))
+                )
+                canvas.drawCircle(
+                    x, y, max(1.5, 3.5 * u), _paint(_colour("#F5F1D6", alpha))
+                )
+
+    def _draw_ball_path(self, canvas, frame, opts):
+        finished = self._finished_play(frame, opts)
+        current = self._play_at(frame)
+        if finished is not None and finished != current:
+            self._draw_play(canvas, finished, frame, opts, 0.55)
+        if current is not None:
+            self._draw_play(canvas, current, frame, opts, 0.95)
+
+    def _draw_highlight(self, canvas, frame, opts, available):
+        i = self._finished_play(frame, opts)
+        if i is None:
+            return
+        table, _, _ = self._plays()
+        play = table.iloc[i]
+        u = min(opts.width / 1920, opts.height / 1080)
+        end = int(play.end_frame)
+        seconds = (end - int(play.start_frame)) / self.clip.meta.fps
+        if play.outcome == "goal":
+            team = play.goal_for if play.goal_for in self.colours else play.team
+            title = "GOAL"
+        else:
+            team = "away" if play.team == "home" else "home"
+            title = "BALL WON"
+            position = self._ball_at(end)
+            if position is not None:
+                canvas.drawCircle(
+                    *self.pitch_to_px(*position, opts),
+                    max(6, 16 * u),
+                    _paint(_colour(self.colours[team], 0.9), max(1.5, 3 * u)),
+                )
+        name = (self.clip.meta.home if team == "home" else self.clip.meta.away).name
+        team_name = {
+            "home": self.clip.meta.home.name,
+            "away": self.clip.meta.away.name,
+        }
+        if play.outcome != "goal":
+            detail = f"from {team_name[play.team]} after {play.passes} passes"
+        elif play.team == team:
+            detail = f"{play.passes} passes, {seconds:.1f} s"
+        else:
+            detail = f"last touched by {team_name[play.team]}"
+        big, small = skia.Font(self._font, 34 * u), skia.Font(self._font, 19 * u)
+        heading = f"{title}  {name}"
+        width = max(big.measureText(heading), small.measureText(detail)) + 48 * u
+        x, y = available / 2 - width / 2, 22 * u
+        canvas.drawRoundRect(
+            skia.Rect.MakeXYWH(x, y, width, 82 * u),
+            10 * u,
+            10 * u,
+            _paint(_colour("#0A1720", 0.86)),
+        )
+        canvas.drawRect(
+            skia.Rect.MakeXYWH(x, y, 7 * u, 82 * u),
+            _paint(_colour(self.colours[team])),
+        )
+        self._text(canvas, heading, x + 26 * u, y + 40 * u, 34 * u)
+        self._text(canvas, detail, x + 26 * u, y + 68 * u, 19 * u, "#9DB4BF")
+
+    def _draw_team_lines(self, canvas, frame, opts):
+        u = min(opts.width / 1920, opts.height / 1080)
+        for role in ("home", "away"):
+            lines = tactics.team_lines(self.clip, frame, role)
+            if not lines:
+                continue
+            colour = self.colours[role]
+            for line in lines:
+                p0 = self.pitch_to_px(line["x"], line["y_min"] - 2, opts)
+                p1 = self.pitch_to_px(line["x"], line["y_max"] + 2, opts)
+                paint = _paint(_colour(colour, 0.75), max(1.5, 4 * u))
+                paint.setStrokeCap(skia.Paint.kRound_Cap)
+                canvas.drawLine(*p0, *p1, paint)
+                self._text(
+                    canvas,
+                    f"{line['name'][:3].upper()} {line['n']}",
+                    p0[0] - 18 * u,
+                    p0[1] - 8 * u,
+                    max(8, 14 * u),
+                    colour,
+                )
+
+    def _tactics_hud(self, canvas, frame, opts, x, y, u):
+        row = y
+        if opts.ball_path:
+            table, _, _ = self._plays()
+            i = self._play_at(frame)
+            self._hud_text(canvas, "PLAY (now)", x, row, 16 * u, "#9DB4BF")
+            if i is None:
+                self._hud_text(canvas, "—", x, row + 29 * u, 21 * u)
+            else:
+                play = table.iloc[i]
+                _, _, pass_frames = self._plays()
+                made = sum(1 for f in pass_frames[i] if f <= frame)
+                seconds = (min(frame, int(play.end_frame)) - int(play.start_frame)) / (
+                    self.clip.meta.fps
+                )
+                self._hud_text(
+                    canvas,
+                    f"{made} passes  {seconds:.1f} s",
+                    x,
+                    row + 29 * u,
+                    21 * u,
+                    self.colours[play.team],
+                    mono=True,
+                )
+            row += 62 * u
+        if opts.team_lines:
+            self._hud_text(
+                canvas, "LINES (now): def / mid / att m", x, row, 16 * u, "#9DB4BF"
+            )
+            for i, role in enumerate(("home", "away")):
+                lines = tactics.team_lines(self.clip, frame, role)
+                text = (
+                    "/".join(f"{line['depth_m']:.0f}" for line in lines)
+                    if lines
+                    else "—"
+                )
+                self._hud_text(
+                    canvas,
+                    text,
+                    x + i * 190 * u,
+                    row + 29 * u,
+                    21 * u,
+                    self.colours[role],
+                    mono=True,
+                    right=x + (i + 1) * 190 * u - 8 * u,
+                )
 
     def _draw_hud(self, canvas, frame, opts, left):
         u = min(opts.width / 1920, opts.height / 1080)
@@ -571,6 +782,8 @@ class Renderer:
                 self.colours[role],
                 mono=True,
             )
+        if opts.selected_track is None and (opts.team_lines or opts.ball_path):
+            self._tactics_hud(canvas, frame, opts, x, y + 770 * u, u)
         if opts.selected_track is not None:
             track = self._summary["tracks"].get(str(opts.selected_track))
             if track is not None:
@@ -624,7 +837,7 @@ class Renderer:
         )
         self._hud_text(
             canvas,
-            "C control  D lines  L id/speed/off",
+            "C control  D line  F lines  B ball  L labels",
             x,
             opts.height - 28 * u,
             14 * u,

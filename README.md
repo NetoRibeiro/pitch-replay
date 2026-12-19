@@ -47,6 +47,8 @@ uv run --no-editable pitch-replay view build/demo --control --lines --labels spe
 uv run --no-editable pitch-replay stats build/demo
 uv run --no-editable pitch-replay render build/demo -o build/demo.mp4 --trails --shape --control --lines --labels speed
 uv run --no-editable pitch-replay render build/demo -o build/pitch.mp4 --size 1280x720 --start 1 --end 5 --heatmap home --no-hud --no-labels
+uv run --no-editable pitch-replay view build/demo --team-lines --ball-path
+uv run --no-editable pitch-replay stream build/demo --team-lines --ball-path --lines --url build/test-live.flv
 ```
 
 Video export uses the stock `imageio-ffmpeg` wheel and its bundled executable;
@@ -77,6 +79,8 @@ or supply their own appropriately licensed build. See the
 | L | Cycle labels: track ID / smoothed speed / off |
 | C | Toggle nearest-player space control |
 | D | Toggle defensive lines |
+| F | Toggle team lines (defence, midfield, attack) |
+| B | Toggle the ball path of the current play |
 | T | Toggle trails |
 | H | Cycle heatmap off / home / away |
 | S | Toggle team shape |
@@ -161,6 +165,50 @@ turns can be reduced by smoothing. Selected-track sprint counts cover the
 whole clip and are labelled accordingly. All new statistics use home/away
 observations only; unknowns, referees, balls and carried positions contribute
 nothing.
+
+## Team lines, plays and live streaming
+
+`--team-lines` (key F) splits each team's observed outfield players into
+defence, midfield and attack lines by depth, after excluding the goalkeeper.
+Each line is drawn across the width its players cover and labelled with its
+player count; the HUD shows each line's distance from the team's own goal.
+Lines need a known attack direction, at least seven observed outfield players
+and a camera view covering the team's whole depth across both touchlines;
+otherwise they are not drawn rather than guessed.
+
+`--ball-path` (key B) follows plays: a play is one team's spell on the ball,
+from winning it until the opponent wins it, a goal, a ball nobody owns for
+more than four seconds, an unusable span or the clip end. Its observed ball
+path is drawn in the team colour from where the play started, with a dot at
+each pass reception. When a play ends in a goal or the ball is won, its full
+path stays on screen for three seconds with a `GOAL` or `BALL WON` banner. A
+spell shorter than 0.6 s counts as a contact, not a change of possession.
+Tracking has no ball height, so a ball between the posts may have gone over
+the bar: a goal needs the observed ball to cross the goal line between the
+posts and the next restart to be a kick-off at the centre spot (the ball
+reappearing there, or sitting still there, within three minutes). A goal kick
+or corner restart, or a ball hidden as it crossed, is not counted. The goal
+is credited to the team attacking that goal; the banner says so when another
+team touched the ball last. `stats` adds per-team play, goal,
+ball-lost, ball-won and pass totals under `plays`.
+
+`stream` sends the same picture live to YouTube. Create a stream in YouTube
+Studio, copy its stream key and keep it out of the command line:
+
+```powershell
+$env:YOUTUBE_STREAM_KEY = "your-stream-key"
+uv run --no-editable pitch-replay stream build/demo --team-lines --ball-path --lines --prepared build/live.mp4
+```
+
+Rendering a frame can take longer than a frame interval, so `stream` first
+renders the replay once (constant bitrate, keyframes every two seconds and a
+silent AAC track, as YouTube ingest expects), then publishes it at real-time
+pace without re-encoding. `--prepared PATH` keeps that video and reuses it on
+later runs, so prepare ahead of time and go live instantly; delete the file
+after changing options. `--loop` repeats until Ctrl+C, `--bitrate` sets video
+kbit/s (default 6000) and `--url` sends to another RTMP server, or to a local
+`.flv` file for a dry run. The stream key is never printed; messages show it
+as `****`. All `render` layer and size options apply.
 
 ## Limits
 
