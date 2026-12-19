@@ -22,6 +22,34 @@ def _ffmpeg_executable() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
+FILE_CODEC_ARGS = ["-c:v", "libx264", "-crf", "16", "-preset", "medium"]
+
+
+def stream_codec_args(fps: float, bitrate_kbps: int = 6000) -> list[str]:
+    """Constant-rate H.264 with a keyframe every two seconds, as live ingest expects."""
+    if bitrate_kbps <= 0:
+        raise ValueError("bitrate must be positive")
+    gop = str(max(1, round(2 * fps)))
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-b:v",
+        f"{bitrate_kbps}k",
+        "-maxrate",
+        f"{bitrate_kbps}k",
+        "-bufsize",
+        f"{2 * bitrate_kbps}k",
+        "-g",
+        gop,
+        "-keyint_min",
+        gop,
+        "-sc_threshold",
+        "0",
+    ]
+
+
 def render_video(
     clip: Clip,
     out_path: Path,
@@ -31,7 +59,11 @@ def render_video(
     progress: Callable[[int, int], None] | None = None,
     side_by_side: bool = False,
     video: Path | None = None,
+    codec_args: list[str] | None = None,
+    silent_audio: bool = False,
 ) -> Path:
+    """Encode the replay to MP4. Stream preparation passes its own codec
+    arguments and a silent AAC track, which live platforms require."""
     opts = (
         opts
         if opts is not None
@@ -84,13 +116,26 @@ def render_video(
         str(clip.meta.fps),
         "-i",
         "pipe:0",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-crf",
-        "16",
-        "-preset",
-        "medium",
+        *(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+            ]
+            if silent_audio
+            else ["-an"]
+        ),
+        *(FILE_CODEC_ARGS if codec_args is None else codec_args),
         "-pix_fmt",
         "yuv420p",
         "-movflags",

@@ -12,7 +12,9 @@ from .export import render_video
 from .importers import import_open_data
 from .renderer import RenderOptions
 from .stats import summary
+from .stream import DEFAULT_KEY_ENV, describe, resolve_url, stream_clip
 from .synthetic import synthetic_clip
+from .tactics import play_summary
 from .tracking import load_clip, save_clip
 from .viewer import run_viewer
 
@@ -44,18 +46,46 @@ def _parser():
     importer.add_argument("--start", type=float, default=0.0)
     importer.add_argument("--end", type=float, default=60.0)
     importer.add_argument("-o", type=Path, required=True)
-    for command in ("view", "stats", "render"):
-        p = sub.add_parser(command)
+    for command in ("view", "stats", "render", "stream"):
+        p = sub.add_parser(
+            command,
+            help="stream the replay live to YouTube" if command == "stream" else None,
+        )
         p.add_argument("folder", type=Path)
-        if command in ("view", "render"):
+        if command != "stats":
             p.add_argument("--control", action="store_true")
             p.add_argument("--lines", action="store_true")
+            p.add_argument(
+                "--team-lines",
+                action="store_true",
+                help="defence, midfield and attack lines per team",
+            )
+            p.add_argument(
+                "--ball-path",
+                action="store_true",
+                help="ball path of the current play, with goal and ball-won highlights",
+            )
             p.add_argument("--labels", choices=("id", "speed", "off"), default="id")
             p.add_argument(
                 "--no-labels", dest="labels", action="store_const", const="off"
             )
         if command == "render":
             p.add_argument("-o", type=Path, required=True)
+        if command == "stream":
+            p.add_argument(
+                "--url",
+                help="RTMP URL or local .flv file; default: YouTube with the key "
+                f"from ${DEFAULT_KEY_ENV}",
+            )
+            p.add_argument("--key-env", default=DEFAULT_KEY_ENV)
+            p.add_argument("--loop", action="store_true")
+            p.add_argument(
+                "--prepared",
+                type=Path,
+                help="keep the rendered live video here and reuse it if it exists",
+            )
+            p.add_argument("--bitrate", type=int, default=6000, help="video kbit/s")
+        if command in ("render", "stream"):
             p.add_argument("--size")
             p.add_argument("--side-by-side", action="store_true")
             p.add_argument("--video", type=Path)
@@ -182,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             dimensions = (
                 _size(args.size or ("3840x1080" if args.side_by_side else "1920x1080"))
-                if args.command == "render"
+                if args.command in ("render", "stream")
                 else None
             )
             clip = load_clip(args.folder)
@@ -190,11 +220,16 @@ def main(argv: list[str] | None = None) -> int:
                 run_viewer(
                     clip,
                     RenderOptions(
-                        control=args.control, lines=args.lines, labels=args.labels
+                        control=args.control,
+                        lines=args.lines,
+                        labels=args.labels,
+                        team_lines=args.team_lines,
+                        ball_path=args.ball_path,
                     ),
                 )
             elif args.command == "stats":
                 result = summary(clip)
+                result["plays"] = play_summary(clip)
                 print(json.dumps(result, indent=2, allow_nan=False))
                 source = result["attack_directions"]["source"]
                 print(
@@ -219,7 +254,52 @@ def main(argv: list[str] | None = None) -> int:
                     labels=args.labels,
                     control=args.control,
                     lines=args.lines,
+                    team_lines=args.team_lines,
+                    ball_path=args.ball_path,
                 )
+                if args.command == "stream":
+                    url = resolve_url(args.url, args.key_env)
+                    if args.prepared is not None and args.prepared.is_file():
+                        print(
+                            f"Using prepared video {args.prepared} (delete it to re-render)",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print("Preparing the live video...", file=sys.stderr)
+
+                    def progress(i, n):
+                        if i == n or i % max(1, round(clip.meta.fps * 10)) == 0:
+                            print(
+                                f"rendered {i}/{n} frames", file=sys.stderr, flush=True
+                            )
+
+                    def on_live():
+                        print(
+                            f"Live: streaming to {describe(url)}"
+                            + (" (looping; Ctrl+C to stop)" if args.loop else ""),
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+                    finished = stream_clip(
+                        clip,
+                        url,
+                        opts,
+                        args.start,
+                        args.end,
+                        loop=args.loop,
+                        prepared=args.prepared,
+                        progress=progress,
+                        side_by_side=args.side_by_side,
+                        video=args.video,
+                        bitrate_kbps=args.bitrate,
+                        on_live=on_live,
+                    )
+                    print(
+                        "Stream finished" if finished else "Stream stopped",
+                        file=sys.stderr,
+                    )
+                    return 0
                 render_video(
                     clip,
                     args.o,
