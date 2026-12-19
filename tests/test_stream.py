@@ -37,6 +37,34 @@ def test_stream_key_never_appears_in_messages():
     assert stream.redact("build/out.flv", "build/out.flv") == "build/out.flv"
 
 
+@pytest.mark.parametrize(
+    ("url", "secrets", "shown"),
+    [
+        (
+            "rtmps://user:hunter22@live.example.com/app/key-9876",
+            ["hunter22", "key-9876"],
+            "rtmps://user:****@live.example.com/app/****",
+        ),
+        (
+            "srt://ingest.example.com:9000?streamid=sid-5555&passphrase=pass-4444",
+            ["sid-5555", "pass-4444"],
+            "srt://ingest.example.com:9000?streamid=****&passphrase=****",
+        ),
+        (
+            "http://upload.example.com/live/tok-3333",
+            ["tok-3333"],
+            "http://upload.example.com/live/****",
+        ),
+    ],
+)
+def test_redact_masks_credentials_queries_and_keys_for_any_scheme(url, secrets, shown):
+    text = f"Failed {url}; " + " ".join(secrets)
+    hidden = stream.redact(text, url)
+    for secret in secrets:
+        assert secret not in hidden
+    assert stream.describe(url) == shown
+
+
 def test_publish_command_copies_at_real_time_and_can_loop(tmp_path):
     once = stream.publish_command("ffmpeg", tmp_path / "v.mp4", "rtmp://h/a/k", False)
     assert "-re" in once and "-stream_loop" not in once

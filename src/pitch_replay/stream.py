@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .export import _ffmpeg_executable, render_video, stream_codec_args
 from .renderer import RenderOptions
@@ -40,17 +41,52 @@ def resolve_url(url: str | None, key_env: str = DEFAULT_KEY_ENV) -> str:
 
 
 def _is_network(url: str) -> bool:
-    return url.split("://", 1)[0].lower() in ("rtmp", "rtmps", "srt", "rtsp")
+    """Any URL with a scheme is a remote target; anything else is a local file."""
+    return "://" in url
+
+
+def _masked(url: str) -> tuple[str, list[str]]:
+    """The URL with its password, query values and last path segment hidden."""
+    parts = urlsplit(url)
+    secrets: list[str] = []
+    netloc = parts.netloc
+    if parts.password:
+        secrets.append(parts.password)
+        user, _, host = netloc.rpartition("@")
+        netloc = user.split(":", 1)[0] + ":****@" + host
+    path = parts.path.rstrip("/")
+    if "/" in path and path.rsplit("/", 1)[-1]:
+        head, last = path.rsplit("/", 1)
+        secrets.append(last)
+        path = head + "/****"
+    query = []
+    for pair in parts.query.split("&") if parts.query else []:
+        name, sep, value = pair.partition("=")
+        if sep and value:
+            secrets.append(value)
+            pair = name + "=****"
+        query.append(pair)
+    shown = parts.scheme + "://" + netloc + path
+    if query:
+        shown += "?" + "&".join(query)
+    return shown, secrets
 
 
 def redact(text: str, url: str) -> str:
-    """Hide the stream key (the URL's last path segment) in messages."""
+    """Hide the stream key, passwords and query values of `url` in messages.
+
+    The whole URL is always masked. Its secret parts are also masked wherever
+    they appear on their own, except one- to three-character values, which
+    would otherwise garble unrelated text.
+    """
     if not _is_network(url):
         return text
-    secret = url.rstrip("/").rsplit("/", 1)[-1]
-    shown = url[: len(url) - len(secret)] + "****"
+    shown, secrets = _masked(url)
     text = text.replace(url, shown)
-    return text.replace(secret, "****") if len(secret) >= 4 else text
+    for secret in sorted(secrets, key=len, reverse=True):
+        if len(secret) >= 4:
+            text = text.replace(secret, "****")
+    return text
 
 
 def describe(url: str) -> str:
