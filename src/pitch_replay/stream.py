@@ -46,30 +46,44 @@ def _is_network(url: str) -> bool:
 
 
 def _masked(url: str) -> tuple[str, list[str]]:
-    """The URL with its password, query values and last path segment hidden."""
+    """The URL with every part that may carry a secret hidden.
+
+    Fails closed: the whole user-info, the last path segment, every query value
+    (or the whole item when it has no ``=``) and the fragment are masked, and
+    the raw text after the URL's last ``/`` is also a secret, so a key holding
+    ``?`` or ``#`` is hidden whatever the parser makes of it.
+    """
     parts = urlsplit(url)
     secrets: list[str] = []
+    raw_tail = url.rstrip("/").rsplit("/", 1)[-1]
+    if "/" in url.split("://", 1)[1].rstrip("/") and raw_tail:
+        secrets.append(raw_tail)
     netloc = parts.netloc
-    if parts.password:
-        secrets.append(parts.password)
-        user, _, host = netloc.rpartition("@")
-        netloc = user.split(":", 1)[0] + ":****@" + host
+    if "@" in netloc:
+        userinfo, _, host = netloc.rpartition("@")
+        secrets += [userinfo, *userinfo.split(":", 1)]
+        netloc = "****@" + host
     path = parts.path.rstrip("/")
     if "/" in path and path.rsplit("/", 1)[-1]:
         head, last = path.rsplit("/", 1)
         secrets.append(last)
         path = head + "/****"
     query = []
-    for pair in parts.query.split("&") if parts.query else []:
-        name, sep, value = pair.partition("=")
-        if sep and value:
+    for item in parts.query.split("&") if parts.query else []:
+        name, sep, value = item.partition("=")
+        if sep:
             secrets.append(value)
-            pair = name + "=****"
-        query.append(pair)
+            query.append(name + "=****")
+        else:
+            secrets.append(item)
+            query.append("****")
     shown = parts.scheme + "://" + netloc + path
     if query:
         shown += "?" + "&".join(query)
-    return shown, secrets
+    if parts.fragment:
+        secrets.append(parts.fragment)
+        shown += "#****"
+    return shown, [s for s in secrets if s]
 
 
 def redact(text: str, url: str) -> str:

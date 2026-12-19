@@ -43,12 +43,27 @@ def test_stream_key_never_appears_in_messages():
         (
             "rtmps://user:hunter22@live.example.com/app/key-9876",
             ["hunter22", "key-9876"],
-            "rtmps://user:****@live.example.com/app/****",
+            "rtmps://****@live.example.com/app/****",
         ),
         (
             "srt://ingest.example.com:9000?streamid=sid-5555&passphrase=pass-4444",
             ["sid-5555", "pass-4444"],
             "srt://ingest.example.com:9000?streamid=****&passphrase=****",
+        ),
+        (
+            "rtmp://tok-2222@live.example.com/app/key-1111",
+            ["tok-2222", "key-1111"],
+            "rtmp://****@live.example.com/app/****",
+        ),
+        (
+            "rtmp://live.example.com/app/key#part-7777",
+            ["part-7777", "key#part-7777"],
+            "rtmp://live.example.com/app/****#****",
+        ),
+        (
+            "rtmp://live.example.com/app/key-6666?flag-8888",
+            ["flag-8888", "key-6666"],
+            "rtmp://live.example.com/app/****?****",
         ),
         (
             "http://upload.example.com/live/tok-3333",
